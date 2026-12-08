@@ -1,4 +1,5 @@
 from pathlib import Path
+from collections import deque
 from random import Random
 import sys
 
@@ -9,15 +10,39 @@ from cocotb.triggers import RisingEdge, Timer
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "model"))
 
 from golden_model import GoldenProtocolEmulator
-from isa import JmpCond, MEM_DEPTH, Opcode, PinMode, SetDest, encode_instr
+from isa import (
+    CrcMode,
+    FIFO_DEPTH,
+    FifoMode,
+    InMode,
+    JmpCond,
+    MEM_DEPTH,
+    Opcode,
+    OutMode,
+    PinMode,
+    SetDest,
+    WaitPol,
+    encode_instr,
+)
 
 
 def pad_program(program: list[int]) -> list[int]:
     assert len(program) <= MEM_DEPTH
     return list(program) + [0x0000] * (MEM_DEPTH - len(program))
 
+def push_tx_both(tx_fifo: deque[int], emu: GoldenProtocolEmulator, byte_val: int):
+    assert len(tx_fifo) < FIFO_DEPTH
+    tx_fifo.append(byte_val & 0xFF)
+    assert emu.host_push_tx(byte_val & 0xFF)
 
-def check_core_state(dut, emu: GoldenProtocolEmulator, context: str = ""):
+
+def check_core_state(
+    dut,
+    emu: GoldenProtocolEmulator,
+    tx_fifo: deque[int] | None = None,
+    rx_fifo: deque[int] | None = None,
+    context: str = "",
+):
     st = emu.state_snapshot()
     prefix = f"[{context}] " if context else ""
     checks = [
@@ -25,12 +50,20 @@ def check_core_state(dut, emu: GoldenProtocolEmulator, context: str = ""):
         ("delay_cnt", int(dut.delay_cnt.value), st["delay_cnt"]),
         ("x", int(dut.x.value), st["x"]),
         ("y", int(dut.y.value), st["y"]),
+        ("osr", int(dut.osr.value), st["osr"]),
+        ("isr", int(dut.isr.value), st["isr"]),
+        ("crc", int(dut.crc.value), st["crc"]),
+        ("last_in_bit", int(dut.last_in_bit.value), st["last_in_bit"]),
         ("uo_out", int(dut.uo_out.value), st["core_uo_out"]),
         ("uio_out", int(dut.uio_out.value), st["uio_out"]),
         ("uio_oe", int(dut.uio_oe.value), st["uio_oe"]),
     ]
     for name, got, expected in checks:
         assert got == expected, f"{prefix}{name} mismatch: got 0x{got:02X}, expected 0x{expected:02X}"
+    if tx_fifo is not None:
+        assert list(tx_fifo) == list(emu.tx_fifo), f"{prefix}tx_fifo mismatch: {list(tx_fifo)} != {list(emu.tx_fifo)}"
+    if rx_fifo is not None:
+        assert list(rx_fifo) == list(emu.rx_fifo), f"{prefix}rx_fifo mismatch: {list(rx_fifo)} != {list(emu.rx_fifo)}"
 
 
 async def init_core(dut, program: list[int], reset_cycles: int = 2) -> tuple[GoldenProtocolEmulator, list[int]]:
@@ -52,6 +85,10 @@ async def init_core(dut, program: list[int], reset_cycles: int = 2) -> tuple[Gol
 
     dut.rst_n.value = 1
     dut.run_en.value = 1
+    dut.uio_in.value = 0xFF
+    dut.tx_data.value = 0x00
+    dut.tx_empty.value = 1
+    dut.rx_full.value = 0
     await Timer(1, unit="ns")
     return emu, imem
 
@@ -62,22 +99,48 @@ async def step_and_compare(
     imem: list[int],
     rst_n: int = 1,
     run_en: int = 1,
+    uio_in: int = 0xFF,
+    tx_fifo: deque[int] | None = None,
+    rx_fifo: deque[int] | None = None,
     context: str = "",
 ):
     dut.rst_n.value = rst_n
     dut.run_en.value = run_en
     dut.instr.value = imem[int(dut.pc.value)]
+    dut.uio_in.value = uio_in
+    dut.tx_empty.value = 1 if (tx_fifo is None or len(tx_fifo) == 0) else 0
+    dut.tx_data.value = tx_fifo[0] if (tx_fifo and len(tx_fifo) > 0) else 0
+    dut.rx_full.value = 1 if (rx_fifo is not None and len(rx_fifo) >= FIFO_DEPTH) else 0
+
+    # Esperar 1 ns para que se asiente la lógica combinacional antes del flanco
+    await Timer(1, unit="ns")
+    pop_req = int(dut.tx_pop.value)
+    push_req = int(dut.rx_push.value)
+    push_byte = int(dut.rx_data.value)
+
+    # Verificar que exec_active bloquea pulsos falsos en reset, pausa o delay
+    if (not rst_n) or (not run_en) or (int(dut.delay_cnt.value) != 0):
+        assert pop_req == 0 and push_req == 0, f"[{context}] Pulso FIFO ilegal fuera de exec_active"
 
     await RisingEdge(dut.clk)
     await Timer(1, unit="ns")
 
     if not rst_n:
+        if tx_fifo is not None:
+            tx_fifo.clear()
+        if rx_fifo is not None:
+            rx_fifo.clear()
         emu.reset()
         emu.load_program(imem)
-    elif run_en:
-        emu.step_core()
+    else:
+        if tx_fifo is not None and pop_req and len(tx_fifo) > 0:
+            tx_fifo.popleft()
+        if rx_fifo is not None and push_req and len(rx_fifo) < FIFO_DEPTH:
+            rx_fifo.append(push_byte)
+        if run_en:
+            emu.step_core(uio_in=uio_in)
 
-    check_core_state(dut, emu, context=context)
+    check_core_state(dut, emu, tx_fifo=tx_fifo, rx_fifo=rx_fifo, context=context)
 
 
 @cocotb.test()
@@ -221,3 +284,149 @@ async def test_randomized_s2_program(dut):
         rst_n = 0 if cycle in (100, 101) else 1
         run_en = 0 if rng.random() < 0.15 else 1
         await step_and_compare(dut, emu, imem, rst_n=rst_n, run_en=run_en, context=f"rand_{cycle}")
+
+@cocotb.test()
+async def test_wait_and_stall_timing(dut):
+    """WAIT HIGH/LOW stalls without loading delay_cnt, then applies 1 + delay when met."""
+    prog = [
+        encode_instr(Opcode.WAIT, WaitPol.HIGH, operand=2, delay=2),  # 0: esperar pin2 == 1
+        encode_instr(Opcode.WAIT, WaitPol.LOW,  operand=5, delay=1),  # 1: esperar pin5 == 0
+        encode_instr(Opcode.PIN,  PinMode.SET,  operand=0, delay=0),  # 2: marca fin
+        encode_instr(Opcode.JMP,  JmpCond.ALWAYS, operand=3, delay=0),
+    ]
+    emu, imem = await init_core(dut, prog)
+
+    # 3 ciclos en stall (pin2 == 0): PC=0 y delay_cnt=0 siempre
+    for c in range(3):
+        await step_and_compare(dut, emu, imem, uio_in=0x00, context=f"wait_hi_stall_{c}")
+        assert int(dut.pc.value) == 0 and int(dut.delay_cnt.value) == 0
+
+    # pin2 pasa a 1 (y pin5=1 para bloquear la siguiente WAIT LOW) -> avanza + carga delay=2
+    await step_and_compare(dut, emu, imem, uio_in=(1 << 2) | (1 << 5), context="wait_hi_pass")
+    assert int(dut.pc.value) == 1 and int(dut.delay_cnt.value) == 2
+
+    # 2 ciclos consumiendo delay_cnt
+    for c in range(2):
+        await step_and_compare(dut, emu, imem, uio_in=(1 << 5), context=f"wait_hi_delay_{c}")
+
+    # 2 ciclos en stall en WAIT LOW (pin5 == 1)
+    for c in range(2):
+        await step_and_compare(dut, emu, imem, uio_in=(1 << 5), context=f"wait_lo_stall_{c}")
+        assert int(dut.pc.value) == 1 and int(dut.delay_cnt.value) == 0
+
+    # pin5 baja a 0 -> avanza a PC=2 con delay=1, luego ejecuta PIN SET 0
+    await step_and_compare(dut, emu, imem, uio_in=0x00, context="wait_lo_pass")
+    assert int(dut.pc.value) == 2 and int(dut.delay_cnt.value) == 1
+    await step_and_compare(dut, emu, imem, uio_in=0x00, context="wait_lo_delay")
+    await step_and_compare(dut, emu, imem, uio_in=0x00, context="wait_done_pin")
+    assert int(dut.uo_out.value) == 0x01
+
+@cocotb.test()
+async def test_out_push_pull_and_open_drain(dut):
+    """Exercise OUT LSB/MSB push-pull and open-drain modes plus OD safety invariant."""
+    prog = [
+        encode_instr(Opcode.PULL, FifoMode.BLOCK, operand=0, delay=0),  # 0: cargar 0xA5
+        encode_instr(Opcode.SET,  SetDest.X,      operand=3, delay=0),  # 1: 4 bits LSB PP
+        encode_instr(Opcode.OUT,  OutMode.LSB_PIN, operand=0, delay=0), # 2
+        encode_instr(Opcode.JMP,  JmpCond.X_NZ,   operand=2, delay=0),  # 3
+        encode_instr(Opcode.PULL, FifoMode.BLOCK, operand=0, delay=0),  # 4: cargar 0xC3
+        encode_instr(Opcode.SET,  SetDest.X,      operand=3, delay=0),  # 5: 4 bits MSB PP
+        encode_instr(Opcode.OUT,  OutMode.MSB_PIN, operand=1, delay=0), # 6
+        encode_instr(Opcode.JMP,  JmpCond.X_NZ,   operand=6, delay=0),  # 7
+        encode_instr(Opcode.PULL, FifoMode.BLOCK, operand=0, delay=0),  # 8: cargar 0x5A
+        encode_instr(Opcode.SET,  SetDest.X,      operand=3, delay=0),  # 9: 4 bits OD LSB
+        encode_instr(Opcode.OUT,  OutMode.OD_LSB, operand=2, delay=0),  # 10
+        encode_instr(Opcode.JMP,  JmpCond.X_NZ,   operand=10, delay=0), # 11
+        encode_instr(Opcode.PULL, FifoMode.BLOCK, operand=0, delay=0),  # 12: cargar 0xA5
+        encode_instr(Opcode.SET,  SetDest.X,      operand=3, delay=0),  # 13: 4 bits OD MSB
+        encode_instr(Opcode.OUT,  OutMode.OD_MSB, operand=3, delay=0),  # 14
+        encode_instr(Opcode.JMP,  JmpCond.X_NZ,   operand=14, delay=0), # 15
+        encode_instr(Opcode.JMP,  JmpCond.ALWAYS, operand=16, delay=0), # 16
+    ]
+    emu, imem = await init_core(dut, prog)
+    tx_fifo: deque[int] = deque(maxlen=FIFO_DEPTH)
+    for b in (0xA5, 0xC3, 0x5A, 0xA5):
+        push_tx_both(tx_fifo, emu, b)
+
+    for c in range(45):
+        await step_and_compare(dut, emu, imem, tx_fifo=tx_fifo, context=f"out_c{c}")
+        # Pines 2 y 3 son Open-Drain: nunca conducir 1 activo
+        assert (int(dut.uio_out.value) & int(dut.uio_oe.value) & 0b1100) == 0
+
+@cocotb.test()
+async def test_in_shift_jmp_pin0_and_crc(dut):
+    """Verify IN SHIFT_L/R, JMP PIN_0 taken & not-taken, and CRC MOV_OSR/MOV_ISR/RESET."""
+    prog = [
+        encode_instr(Opcode.IN,  InMode.SHIFT_L,  operand=4, delay=0),   # 0: bit 1
+        encode_instr(Opcode.IN,  InMode.SHIFT_L,  operand=4, delay=0),   # 1: bit 0
+        encode_instr(Opcode.IN,  InMode.SHIFT_L,  operand=4, delay=0),   # 2: bit 1
+        encode_instr(Opcode.JMP, JmpCond.PIN_0,   operand=10, delay=0),  # 3: last=1 -> NO salta
+        encode_instr(Opcode.IN,  InMode.SHIFT_R,  operand=4, delay=0),   # 4: bit 0 -> last=0
+        encode_instr(Opcode.JMP, JmpCond.PIN_0,   operand=7, delay=0),   # 5: last=0 -> SALTA a 7
+        encode_instr(Opcode.SET, SetDest.X,       operand=31, delay=0),  # 6: debe saltarse
+        encode_instr(Opcode.CRC, CrcMode.MOV_OSR, operand=0, delay=0),   # 7: osr = crc
+        encode_instr(Opcode.CRC, CrcMode.MOV_ISR, operand=0, delay=0),   # 8: isr = crc
+        encode_instr(Opcode.CRC, 3,               operand=0, delay=0),   # 9: reservado (no-op)
+        encode_instr(Opcode.CRC, CrcMode.RESET,   operand=0, delay=0),   # 10: crc = 0
+        encode_instr(Opcode.JMP, JmpCond.ALWAYS,  operand=11, delay=0),  # 11
+    ]
+    emu, imem = await init_core(dut, prog)
+    in_bits = [1, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+
+    for idx, b in enumerate(in_bits):
+        await step_and_compare(dut, emu, imem, uio_in=(b << 4), context=f"in_crc_{idx}")
+
+    assert int(dut.x.value) == 0, "PC=6 debería haberse saltado con JMP PIN_0"
+    assert int(dut.osr.value) == 0x36 and int(dut.isr.value) == 0x36
+    assert int(dut.crc.value) == 0x00
+
+@cocotb.test()
+async def test_pull_push_block_and_noblock(dut):
+    """Verify PULL/PUSH BLOCK stall+unblock and NOBLOCK fallthrough behavior."""
+    prog = [
+        encode_instr(Opcode.PULL, FifoMode.NOBLOCK, operand=0, delay=0),  # 0: vacía -> no stall
+        encode_instr(Opcode.PULL, FifoMode.BLOCK,   operand=0, delay=2),  # 1: stall hasta dato
+        encode_instr(Opcode.IN,   InMode.SHIFT_L,   operand=0, delay=0),  # 2: isr = 0x01
+        encode_instr(Opcode.PUSH, FifoMode.NOBLOCK, operand=0, delay=0),  # 3: llena -> no stall
+        encode_instr(Opcode.PUSH, FifoMode.BLOCK,   operand=0, delay=1),  # 4: stall hasta hueco
+        encode_instr(Opcode.JMP,  JmpCond.ALWAYS,   operand=5, delay=0),  # 5
+    ]
+    emu, imem = await init_core(dut, prog)
+    tx_fifo: deque[int] = deque(maxlen=FIFO_DEPTH)
+    rx_fifo: deque[int] = deque(maxlen=FIFO_DEPTH)
+
+    # Pre-llenar RX_FIFO a tope (4 bytes)
+    for b in (0x10, 0x20, 0x30, 0x40):
+        rx_fifo.append(b)
+        emu.rx_fifo.append(b)
+
+    # PC=0: PULL NOBLOCK vacía -> avanza a PC=1
+    await step_and_compare(dut, emu, imem, tx_fifo=tx_fifo, rx_fifo=rx_fifo, context="pull_nb")
+    assert int(dut.pc.value) == 1
+
+    # PC=1: PULL BLOCK vacía -> 2 ciclos en stall (sin cargar delay)
+    for c in range(2):
+        await step_and_compare(dut, emu, imem, tx_fifo=tx_fifo, rx_fifo=rx_fifo, context=f"pull_stall_{c}")
+        assert int(dut.pc.value) == 1 and int(dut.delay_cnt.value) == 0
+
+    # El host mete 0xDE -> desbloquea PULL BLOCK [2]
+    push_tx_both(tx_fifo, emu, 0xDE)
+    await step_and_compare(dut, emu, imem, tx_fifo=tx_fifo, rx_fifo=rx_fifo, context="pull_ok")
+    assert int(dut.osr.value) == 0xDE and int(dut.delay_cnt.value) == 2
+
+    # 2 ciclos de delay + PC=2 (IN bit=1 -> isr=0x01) + PC=3 (PUSH NOBLOCK con RX llena)
+    for c in range(2):
+        await step_and_compare(dut, emu, imem, tx_fifo=tx_fifo, rx_fifo=rx_fifo, context=f"pull_del_{c}")
+    await step_and_compare(dut, emu, imem, uio_in=0x01, tx_fifo=tx_fifo, rx_fifo=rx_fifo, context="in_for_push")
+    await step_and_compare(dut, emu, imem, tx_fifo=tx_fifo, rx_fifo=rx_fifo, context="push_nb")
+    assert int(dut.pc.value) == 4 and int(dut.isr.value) == 0x01
+
+    # PC=4: PUSH BLOCK llena -> 2 ciclos en stall
+    for c in range(2):
+        await step_and_compare(dut, emu, imem, tx_fifo=tx_fifo, rx_fifo=rx_fifo, context=f"push_stall_{c}")
+        assert int(dut.pc.value) == 4 and int(dut.delay_cnt.value) == 0
+
+    # El host saca 1 byte de RX_FIFO -> desbloquea PUSH BLOCK [1]
+    assert rx_fifo.popleft() == emu.host_pop_rx()
+    await step_and_compare(dut, emu, imem, tx_fifo=tx_fifo, rx_fifo=rx_fifo, context="push_ok")
+    assert int(dut.isr.value) == 0x00 and rx_fifo[-1] == 0x01 and int(dut.delay_cnt.value) == 1
