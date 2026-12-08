@@ -9,6 +9,7 @@ from cocotb.triggers import RisingEdge, Timer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "model"))
 
+from asm import assemble_file
 from golden_model import GoldenProtocolEmulator
 from isa import (
     CrcMode,
@@ -24,6 +25,8 @@ from isa import (
     WaitPol,
     encode_instr,
 )
+
+FIRMWARE_DIR = Path(__file__).resolve().parent.parent / "model" / "firmware"
 
 
 def pad_program(program: list[int]) -> list[int]:
@@ -430,3 +433,158 @@ async def test_pull_push_block_and_noblock(dut):
     assert rx_fifo.popleft() == emu.host_pop_rx()
     await step_and_compare(dut, emu, imem, tx_fifo=tx_fifo, rx_fifo=rx_fifo, context="push_ok")
     assert int(dut.isr.value) == 0x00 and rx_fifo[-1] == 0x01 and int(dut.delay_cnt.value) == 1
+
+@cocotb.test()
+async def test_cosim_uart_tx(dut):
+    """Co-simulate assembled uart_tx.asm cycle-by-cycle and decode UART 8N1 frames."""
+    prog = assemble_file(FIRMWARE_DIR / "uart_tx.asm")
+    emu, imem = await init_core(dut, prog)
+    tx_fifo: deque[int] = deque(maxlen=FIFO_DEPTH)
+    payload = [ord("O"), ord("K"), ord("\n")]
+    for b in payload:
+        push_tx_both(tx_fifo, emu, b)
+
+    tx_trace: list[int] = []
+    for c in range(140):
+        await step_and_compare(dut, emu, imem, tx_fifo=tx_fifo, context=f"uart_c{c}")
+        tx_trace.append(int(dut.uo_out.value) & 1)
+
+    # Decodificar tramas UART 8N1 (4 ciclos/bit, LSB-first)
+    decoded: list[int] = []
+    i = 0
+    while i < len(tx_trace) and tx_trace[i] == 0:
+        i += 1
+    while i < len(tx_trace):
+        if tx_trace[i] == 0:
+            s = i + 2
+            if s + 9 * 4 >= len(tx_trace):
+                break
+            assert tx_trace[s] == 0, f"Start bit inválido en ciclo {i}"
+            byte_val = sum(tx_trace[s + (b + 1) * 4] << b for b in range(8))
+            assert tx_trace[s + 9 * 4] == 1, f"Stop bit inválido en ciclo {i}"
+            decoded.append(byte_val)
+            i = s + 9 * 4
+        else:
+            i += 1
+
+    assert decoded == payload, f"UART decodificado {decoded} != {payload}"
+    assert len(tx_fifo) == 0
+
+@cocotb.test()
+async def test_cosim_spi_master(dut):
+    """Co-simulate assembled spi_master.asm (Mode 0 full-duplex, 2 consecutive bytes)."""
+    prog = assemble_file(FIRMWARE_DIR / "spi_master.asm")
+    emu, imem = await init_core(dut, prog)
+    tx_fifo: deque[int] = deque(maxlen=FIFO_DEPTH)
+    rx_fifo: deque[int] = deque(maxlen=FIFO_DEPTH)
+
+    tx_bytes = [0xA5, 0x5A]
+    slave_bytes = [0x3C, 0xC3]
+    for b in tx_bytes:
+        push_tx_both(tx_fifo, emu, b)
+
+    mosi_bits: list[int] = []
+    mosi_bytes: list[int] = []
+    prev_sck = 0
+    byte_idx = 0
+    bit_idx = 7
+
+    for c in range(140):
+        miso_bit = ((slave_bytes[byte_idx] >> bit_idx) & 1) if byte_idx < len(slave_bytes) else 0
+        await step_and_compare(
+            dut, emu, imem, uio_in=(miso_bit << 3), tx_fifo=tx_fifo, rx_fifo=rx_fifo, context=f"spi_c{c}"
+        )
+        sck = (int(dut.uo_out.value) >> 0) & 1
+        mosi = (int(dut.uo_out.value) >> 1) & 1
+        if prev_sck == 0 and sck == 1:
+            mosi_bits.append(mosi)
+        elif prev_sck == 1 and sck == 0:
+            bit_idx -= 1
+            if bit_idx < 0:
+                mosi_bytes.append(sum(b << (7 - i) for i, b in enumerate(mosi_bits)))
+                mosi_bits.clear()
+                bit_idx = 7
+                byte_idx += 1
+        prev_sck = sck
+
+    assert mosi_bytes == tx_bytes, f"MOSI {mosi_bytes} != {tx_bytes}"
+    assert list(rx_fifo) == slave_bytes, f"MISO RX_FIFO {list(rx_fifo)} != {slave_bytes}"
+
+@cocotb.test()
+async def test_cosim_i2c_master(dut):
+    """Co-simulate assembled i2c_master.asm and verify START, byte, ACK, STOP and OD safety."""
+    prog = assemble_file(FIRMWARE_DIR / "i2c_master.asm")
+    emu, imem = await init_core(dut, prog)
+    tx_fifo: deque[int] = deque(maxlen=FIFO_DEPTH)
+    addr_byte = 0xA0
+    push_tx_both(tx_fifo, emu, addr_byte)
+
+    prev_scl, prev_sda = 1, 1
+    seen_start = False
+    seen_stop = False
+    pending_bit: int | None = None
+    sampled_bits: list[int] = []
+
+    for c in range(95):
+        slave_ack = 0 if int(dut.pc.value) in (11, 12, 13) else 1
+        await step_and_compare(
+            dut, emu, imem, uio_in=(slave_ack << 1) | 1, tx_fifo=tx_fifo, context=f"i2c_c{c}"
+        )
+
+        # Invariante Open-Drain: nunca conducir '1' activo en SCL (bit 0) ni SDA (bit 1)
+        assert (int(dut.uio_out.value) & int(dut.uio_oe.value) & 0b11) == 0, f"Corto OD en ciclo {c}"
+
+        scl_oe = (int(dut.uio_oe.value) >> 0) & 1
+        sda_oe = (int(dut.uio_oe.value) >> 1) & 1
+        scl_phys = 0 if scl_oe else 1
+        sda_phys = 0 if sda_oe else slave_ack
+
+        if prev_scl == 1 and scl_phys == 1 and prev_sda == 1 and sda_phys == 0:
+            seen_start = True
+        elif seen_start and not seen_stop:
+            if prev_scl == 0 and scl_phys == 1:
+                pending_bit = sda_phys
+            elif prev_scl == 1 and scl_phys == 0 and pending_bit is not None:
+                sampled_bits.append(pending_bit)
+                pending_bit = None
+            elif scl_phys == 1 and prev_sda == 0 and sda_phys == 1:
+                seen_stop = True
+                pending_bit = None
+
+        prev_scl, prev_sda = scl_phys, sda_phys
+
+    assert seen_start and seen_stop, "Faltó condición START o STOP en el bus I2C"
+    assert len(sampled_bits) == 9, f"Esperados 9 pulsos SCL (8 bits + ACK), vistos {len(sampled_bits)}"
+    rx_byte = sum(b << (7 - i) for i, b in enumerate(sampled_bits[:8]))
+    assert rx_byte == addr_byte, f"Byte I2C en bus 0x{rx_byte:02X} != 0x{addr_byte:02X}"
+    assert sampled_bits[8] == 0 and (int(dut.isr.value) & 1) == 0, "ACK del esclavo no detectado"
+
+@cocotb.test()
+async def test_randomized_full_isa_program(dut):
+    """300 cycles of random full-ISA instructions with FIFO traffic, uio_in, pauses and reset."""
+    rng = Random(2026)
+    all_ops = [
+        Opcode.JMP, Opcode.WAIT, Opcode.SET, Opcode.PIN,
+        Opcode.OUT, Opcode.IN, Opcode.PULL, Opcode.PUSH, Opcode.CRC, 0x9,
+    ]
+    prog = [
+        encode_instr(rng.choice(all_ops), submode=rng.randint(0, 3), operand=rng.randint(0, 31), delay=rng.randint(0, 3))
+        for _ in range(MEM_DEPTH)
+    ]
+    emu, imem = await init_core(dut, prog)
+    tx_fifo: deque[int] = deque(maxlen=FIFO_DEPTH)
+    rx_fifo: deque[int] = deque(maxlen=FIFO_DEPTH)
+
+    for c in range(300):
+        rst_n = 0 if c in (150, 151) else 1
+        run_en = 0 if rng.random() < 0.12 else 1
+        uio_in = rng.randint(0, 0xFF)
+        if rst_n:
+            if len(tx_fifo) < FIFO_DEPTH and rng.random() < 0.25:
+                push_tx_both(tx_fifo, emu, rng.randint(0, 0xFF))
+            if len(rx_fifo) > 0 and rng.random() < 0.25:
+                assert rx_fifo.popleft() == emu.host_pop_rx()
+        await step_and_compare(
+            dut, emu, imem, rst_n=rst_n, run_en=run_en, uio_in=uio_in,
+            tx_fifo=tx_fifo, rx_fifo=rx_fifo, context=f"full_rand_{c}",
+        )
