@@ -83,4 +83,71 @@ module tt_um_jhg45_ua_proto_emu (
   // Selección de instrucción: micro-ROM BIST si BIST_EN=1, si no IMEM[PC]
   wire [15:0] core_instr = ui_sync2[5] ? bist_instr : imem[core_pc];
 
+  // 1. Interfaz host por nibbles + alimentador y micro-ROM BIST
+  host_interface u_host (
+      .clk          (clk),
+      .rst_n        (rst_n),
+      .ui_sync2     (ui_sync2),
+      .tx_full      (tx_full),
+      .rx_empty     (rx_empty),
+      .bist_pc      (core_pc[2:0]),
+      .effective_run(effective_run),
+      .imem_we      (imem_we),
+      .imem_waddr   (imem_waddr),
+      .imem_wdata   (imem_wdata),
+      .tx_push      (tx_push),
+      .tx_data      (tx_din),
+      .rx_pop       (rx_pop),
+      .bist_instr   (bist_instr)
+  );
+
+  // 2. TX_FIFO: el host (o BIST) empuja bytes; proto_core los extrae con PULL
+  fifo_sync u_tx_fifo (
+      .clk  (clk),
+      .rst_n(rst_n),
+      .push (tx_push),
+      .din  (tx_din),
+      .pop  (tx_pop),
+      .dout (tx_dout),
+      .full (tx_full),
+      .empty(tx_empty)
+  );
+
+  // 3. RX_FIFO: proto_core empuja bytes con PUSH; el host los extrae con RX_POP
+  fifo_sync u_rx_fifo (
+      .clk  (clk),
+      .rst_n(rst_n),
+      .push (rx_push),
+      .din  (rx_din),
+      .pop  (rx_pop),
+      .dout (rx_dout),
+      .full (rx_full),
+      .empty(rx_empty)
+  );
+
+  // 4. Micro-núcleo reprogramable de ciclo exacto
+  proto_core u_core (
+      .clk     (clk),
+      .rst_n   (rst_n),
+      .run_en  (effective_run),
+      .instr   (core_instr),
+      .uio_in  (uio_sync2),
+      .tx_data (tx_dout),
+      .tx_empty(tx_empty),
+      .tx_pop  (tx_pop),
+      .rx_data (rx_din),
+      .rx_full (rx_full),
+      .rx_push (rx_push),
+      .pc      (core_pc),
+      .uo_out  (core_uo_out),
+      .uio_out (uio_out),
+      .uio_oe  (uio_oe)
+  );
+
+  // Mux combinacional de salida: pausado (RUN_EN=0 y BIST_EN=0) expone cabeza de RX_FIFO
+  assign uo_out = effective_run ? core_uo_out : rx_dout;
+
+  // Entrada de potencia de Tiny Tapeout no usada en lógica (evita warning de lint)
+  wire _unused = &{ena, 1'b0};
+
 endmodule
