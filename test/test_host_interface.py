@@ -143,3 +143,95 @@ async def test_tx_fifo_nibble_push_and_full_guard(dut):
     # El siguiente byte con espacio libre debe llegar intacto (sin desfase de nibbles)
     s_ok = await send_tx_byte(0x5A, tx_full=0)
     assert s_ok["tx_push"] == 1 and s_ok["tx_data"] == 0x5A
+
+@cocotb.test()
+async def test_run_en_change_aborts_partial_nibble(dut):
+    """Cambiar RUN_EN a mitad de un ensamblado resetea nib_cnt sin corromper datos."""
+    await init_dut(dut)
+
+    # 1) Metemos 2 nibbles sueltos en modo carga (RUN_EN=0) -> nib_cnt queda en 2
+    for nib in (0xF, 0xE):
+        await step_cycle(dut, wr_stb=1, run_en=0, host_nib=nib)
+        await step_cycle(dut, wr_stb=0, run_en=0)
+    assert int(dut.nib_cnt.value) == 2
+
+    # Al subir RUN_EN=1 (incluso sin pulso WR_STB), run_en_changed limpia nib_cnt a 0
+    await step_cycle(dut, wr_stb=0, run_en=1)
+    assert int(dut.nib_cnt.value) == 0
+
+    # El byte TX 0x7B debe ensamblarse limpio (sin arrastrar 0xE)
+    s_hi = await step_cycle(dut, wr_stb=1, run_en=1, host_nib=0x7)
+    assert s_hi["tx_push"] == 0
+    await step_cycle(dut, wr_stb=0, run_en=1)
+    s_lo = await step_cycle(dut, wr_stb=1, run_en=1, host_nib=0xB)
+    assert s_lo["tx_push"] == 1 and s_lo["tx_data"] == 0x7B
+    await step_cycle(dut, wr_stb=0, run_en=1)
+
+    # 2) Caso inverso: 1 nibble suelto con RUN_EN=1, y en el MISMO ciclo que baja RUN_EN=0
+    #    enviamos el primer nibble de la palabra 0x1234 -> debe entrar como nibble 0
+    await step_cycle(dut, wr_stb=1, run_en=1, host_nib=0x9)
+    await step_cycle(dut, wr_stb=0, run_en=1)
+    assert int(dut.nib_cnt.value) == 1
+
+    for k, nib in enumerate((0x1, 0x2, 0x3, 0x4)):
+        s = await step_cycle(dut, wr_stb=1, run_en=0, host_nib=nib)
+        if k < 3:
+            assert s["imem_we"] == 0
+        else:
+            assert s["imem_we"] == 1
+            assert s["imem_waddr"] == 0
+            assert s["imem_wdata"] == 0x1234
+        await step_cycle(dut, wr_stb=0, run_en=0)
+
+@cocotb.test()
+async def test_rx_pop_gating_and_edge(dut):
+    """rx_pop solo pulsa 1 ciclo en flanco de subida con RUN_EN=0, BIST_EN=0 y rx_empty=0."""
+    await init_dut(dut)
+
+    # Flanco válido: debe pulsar exactamente 1 ciclo
+    s1 = await step_cycle(dut, rx_pop=1, run_en=0, bist_en=0, rx_empty=0)
+    assert s1["rx_pop"] == 1
+    # Mantener RX_POP=1 un ciclo más NO repite el pulso
+    s2 = await step_cycle(dut, rx_pop=1, run_en=0, bist_en=0, rx_empty=0)
+    assert s2["rx_pop"] == 0
+    await step_cycle(dut, rx_pop=0, run_en=0, bist_en=0, rx_empty=0)
+
+    # Casos bloqueados: FIFO vacía, RUN_EN=1 y BIST_EN=1
+    for kwargs in (
+        {"rx_empty": 1, "run_en": 0, "bist_en": 0},
+        {"rx_empty": 0, "run_en": 1, "bist_en": 0},
+        {"rx_empty": 0, "run_en": 0, "bist_en": 1},
+    ):
+        s_blk = await step_cycle(dut, rx_pop=1, **kwargs)
+        assert s_blk["rx_pop"] == 0, f"rx_pop debería quedar bloqueado con {kwargs}"
+        await step_cycle(dut, rx_pop=0, **kwargs)
+
+
+@cocotb.test()
+async def test_bist_feeder_and_priority(dut):
+    """BIST empuja 'O', 'K', '\\n' respetando tx_full, para en 3 e ignora WR_STB/RX_POP."""
+    await init_dut(dut)
+
+    # Byte 0 ('O')
+    s0 = await step_cycle(dut, bist_en=1, tx_full=0)
+    assert s0["effective_run"] == 1
+    assert s0["tx_push"] == 1 and s0["tx_data"] == BIST_BYTES[0]
+
+    # Backpressure con tx_full=1: no empuja ni avanza bist_idx
+    s_wait = await step_cycle(dut, bist_en=1, tx_full=1)
+    assert s_wait["tx_push"] == 0
+    assert int(dut.bist_idx.value) == 1
+
+    # Byte 1 ('K') con WR_STB y RX_POP activos a la vez: BIST tiene prioridad total
+    s1 = await step_cycle(dut, bist_en=1, tx_full=0, wr_stb=1, rx_pop=1, rx_empty=0, host_nib=0xF)
+    assert s1["tx_push"] == 1 and s1["tx_data"] == BIST_BYTES[1]
+    assert s1["imem_we"] == 0 and s1["rx_pop"] == 0
+
+    # Byte 2 ('\n')
+    s2 = await step_cycle(dut, bist_en=1, tx_full=0)
+    assert s2["tx_push"] == 1 and s2["tx_data"] == BIST_BYTES[2]
+
+    # Tras los 3 bytes se detiene indefinidamente hasta el siguiente reset
+    for _ in range(3):
+        s_done = await step_cycle(dut, bist_en=1, tx_full=0)
+        assert s_done["tx_push"] == 0
