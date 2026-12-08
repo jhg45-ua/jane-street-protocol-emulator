@@ -12,7 +12,7 @@ from isa import BIST_BYTES, BIST_PROGRAM, MEM_DEPTH, pack_ui_in
 
 async def init_dut(dut, reset_cycles: int = 2):
     """Arranca el reloj de 50 MHz (20 ns) y aplica reset síncrono."""
-    clock = Clock(dut.clk, 20, units="ns")
+    clock = Clock(dut.clk, 20, unit="ns")
     cocotb.start_soon(clock.start())
 
     dut.rst_n.value = 0
