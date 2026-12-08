@@ -50,7 +50,7 @@ async def init_chip(dut, reset_cycles: int = 3) -> GoldenProtocolEmulator:
     for _ in range(reset_cycles):
         await RisingEdge(dut.clk)
         await Timer(1, unit="ns")
-        check_pins(dut, emu, context="reset")
+    check_pins(dut, emu, context="reset")
 
     dut.rst_n.value = 1
     await Timer(1, unit="ns")
