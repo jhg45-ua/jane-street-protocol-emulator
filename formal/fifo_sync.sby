@@ -1,0 +1,25 @@
+[tasks]
+bmc
+prove
+cover
+
+[options]
+bmc: mode bmc
+bmc: depth 20
+prove: mode prove
+cover: mode cover
+cover: depth 20
+
+[engines]
+bmc: smtbmc bitwuzla
+prove: abc pdr
+cover: smtbmc bitwuzla
+
+[script]
+read -formal fifo_sync.v
+read -formal f_fifo_sync.v
+prep -top f_fifo_sync
+
+[files]
+src/fifo_sync.v
+formal/f_fifo_sync.v
